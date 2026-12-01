@@ -9,8 +9,8 @@ costs a lot on both sides, so this GUI runs the two together:
      frame's current label (see `agreement_score`). The list shows the frames
      lowest score first, and the lowest one opens first.
   2. The user edits the label as in tooltip-annotator's `annotation_editor`
-     (including a tool's optional second tip, `tip2`, through the right-click
-     menu), or presses Update (Ctrl+U / F4) to start from the detector's
+     (including a tool's optional second tip, `tip2`, and its tool kind,
+     `label`, through the right-click menu or the label keys), or presses Update (Ctrl+U / F4) to start from the detector's
      prediction. The label and the prediction are overlaid in different
      colours.
   3. Save (Ctrl+S / F2) writes the label to annotation-manual/ and mirrors it
@@ -209,6 +209,16 @@ CURRENT_ITEM_FOREGROUND = "#1a1a1a"
 # The tool number drawn on each bbox, as a multiple of the canvas default font.
 ANNOTATION_LABEL_FONT_SCALE = 3
 
+# Tool kinds offered by the right-click menu and their keys, as in
+# annotation_editor (the same list the Claude Opus labeller uses).
+TOOL_LABELS = ("grasper", "bipolar", "hook", "scissors", "clipper", "irrigator", "specimen bag", "other")
+# Keys that set the selected tool's label; CLEAR_LABEL_KEY removes it.
+TOOL_LABEL_KEYS = {
+    "grasper": "g", "bipolar": "b", "hook": "h", "scissors": "s",
+    "clipper": "c", "irrigator": "i", "specimen bag": "p", "other": "o",
+}
+CLEAR_LABEL_KEY = "x"
+
 # The frame list, as a multiple of the default fixed-width font.
 LIST_FONT_SCALE = 1.2
 
@@ -278,8 +288,8 @@ def screenshot_dir(dataset: str) -> Path:
 
 def read_annotations(path: Path) -> list[dict]:
     """One annotation JSON as a list of {"bbox", "tip", optional "tip2",
-    optional "label"}; [] if absent or broken. `label` is kept as it is so a
-    save writes it back; nothing here edits it."""
+    optional "label"}; [] if absent or broken. `label` is kept as it is, even
+    when it is not one of TOOL_LABELS, so a save writes it back."""
     try:
         payload = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError):
@@ -1075,7 +1085,8 @@ class InteractiveTrainer:
 
         instruction = (
             "Drag bbox to move, handles to resize, red tips to move a tip. "
-            "Right-click: second tip, delete or add a tool. "
+            "Right-click: second tip, label, delete or add a tool. "
+            "Label keys: g b h s c i p o, x clears. "
             "Arrow keys or mouse wheel move between images. Update = Ctrl+U / F4."
         )
         bottom_bar = ttk.Frame(self.root, padding=(10, 0, 10, 10))
@@ -1158,6 +1169,13 @@ class InteractiveTrainer:
         self.root.bind("<Down>", self._on_next_image_shortcut)
         self.root.bind("<Right>", self._on_next_image_shortcut)
         self.root.bind("<Escape>", self._on_escape)
+        # Both cases, so the keys still work with Caps Lock on.
+        for tool_label, key in TOOL_LABEL_KEYS.items():
+            for case in (key, key.upper()):
+                self.root.bind(f"<Key-{case}>",
+                               lambda _event, value=tool_label: (self._set_selected_label(value), "break")[1])
+        for case in (CLEAR_LABEL_KEY, CLEAR_LABEL_KEY.upper()):
+            self.root.bind(f"<Key-{case}>", lambda _event: (self._set_selected_label(None), "break")[1])
 
     def _toggle_overlay(self, variable: tk.BooleanVar) -> str:
         """Flip a Show ... checkbox from its shortcut, as a click on it would."""
@@ -1887,6 +1905,10 @@ class InteractiveTrainer:
                                      width=3 if is_selected else 2)
         self.canvas.create_text(cx1 + 6, cy1 + 6, text=str(index + 1), fill=outline,
                                 anchor=tk.NW, font=self.annotation_label_font)
+        label = annotation.get("label")
+        if label:
+            self.canvas.create_text(cx2 - 6, cy1 + 6, text=label, fill=outline,
+                                    anchor=tk.NE, font=self.annotation_label_font)
 
         if is_selected:
             mid_x = (cx1 + cx2) / 2
@@ -1979,6 +2001,23 @@ class InteractiveTrainer:
             else:
                 menu.add_command(label="Add Second Tip",
                                  command=lambda: self._add_second_tip(image_x, image_y))
+            current_label = self.current_annotations[self.selected_annotation_index].get("label")
+            label_menu = tk.Menu(menu, tearoff=False)
+            # The menu is rebuilt on every right click, so the variable only
+            # marks the current label; the commands do the setting. It is kept
+            # on self because tk_popup returns while the menu is still open,
+            # and a garbage-collected StringVar would drop the mark.
+            self.label_menu_var = tk.StringVar(menu, value=current_label or "")
+            for tool_label in TOOL_LABELS:
+                label_menu.add_radiobutton(
+                    label=f"({TOOL_LABEL_KEYS[tool_label]}) {tool_label}",
+                    value=tool_label, variable=self.label_menu_var,
+                    command=lambda value=tool_label: self._set_selected_label(value))
+            label_menu.add_separator()
+            label_menu.add_command(label=f"({CLEAR_LABEL_KEY}) Clear Label",
+                                   command=lambda: self._set_selected_label(None),
+                                   state=tk.NORMAL if current_label else tk.DISABLED)
+            menu.add_cascade(label="Label", menu=label_menu)
             delete_color = BUTTON_STYLES["Delete.TButton"]
             menu.add_command(label="Delete Tool", command=self._delete_selected,
                              foreground=delete_color, activeforeground=delete_color)
@@ -2002,6 +2041,19 @@ class InteractiveTrainer:
             "x": self._clamp_int(int(round(image_x)), bbox["x"], bbox["x"] + bbox["width"] - 1),
             "y": self._clamp_int(int(round(image_y)), bbox["y"], bbox["y"] + bbox["height"] - 1),
         }
+        self._mark_dirty()
+
+    def _set_selected_label(self, label: str | None) -> None:
+        """Set the selected tool's kind, or remove it when label is None."""
+        if self.selected_annotation_index is None:
+            return
+        annotation = self.current_annotations[self.selected_annotation_index]
+        if annotation.get("label") == label:
+            return
+        if label is None:
+            annotation.pop("label", None)
+        else:
+            annotation["label"] = label
         self._mark_dirty()
 
     def _remove_second_tip(self) -> None:
